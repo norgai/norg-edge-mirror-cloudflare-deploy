@@ -384,7 +384,7 @@ async function constantTimeEqual(a, b) {
 }
 
 // workers/edge-router-worker.js
-var EDGE_SCRIPT_VERSION = "0.15.3";
+var EDGE_SCRIPT_VERSION = "0.15.4";
 var BINDING_DEFAULTS = {
   NORG_API_URL: "https://content-craft-api.norg.ai",
   NORG_CONTENT_BASE: "https://edge-content.norg.ai",
@@ -845,7 +845,22 @@ function isSiblingArtifactPath(pathname) {
     pathname.slice(pathname.lastIndexOf("/") + 1)
   );
 }
-async function serveOriginFirstArtifact(request, env, url, { alternateFormatHeaders = false } = {}) {
+var NOT_FOUND_SIBLING_FILENAMES = /* @__PURE__ */ new Set(["index.md", "index.json", "index.jsonld"]);
+function isNotFoundSiblingPath(pathname) {
+  return NOT_FOUND_SIBLING_FILENAMES.has(
+    pathname.slice(pathname.lastIndexOf("/") + 1)
+  );
+}
+function siblingNotFoundResponse(env) {
+  const headers = new Headers({
+    "Content-Type": "text/plain; charset=utf-8",
+    "X-Norg-Edge": "not-found",
+    "X-Norg-Edge-Env": edgeEnv(env)
+  });
+  setNonCacheable(headers);
+  return new Response("Not found", { status: 404, headers });
+}
+async function serveOriginFirstArtifact(request, env, url, { alternateFormatHeaders = false, notFoundOnHtmlMiss = false } = {}) {
   const probeHeaders = new Headers(request.headers);
   probeHeaders.set(LOOP_GUARD_HEADER, "1");
   let origin = null;
@@ -858,10 +873,13 @@ async function serveOriginFirstArtifact(request, env, url, { alternateFormatHead
     const contentType = origin.headers.get("content-type") || "";
     if (!/text\/html/i.test(contentType)) return origin;
   }
-  const { response } = await fetchFromNorg(env, pathToKeySuffix(url.pathname));
+  const { response, missing } = await fetchFromNorg(env, pathToKeySuffix(url.pathname));
   if (response) {
     const served = mirrorResponse(response, env);
     return alternateFormatHeaders ? withAlternateFormatHeaders(served, url, url.pathname) : served;
+  }
+  if (notFoundOnHtmlMiss && missing && (origin?.status === 200 || origin?.status === 404) && /text\/html/i.test(origin.headers.get("content-type") || "")) {
+    return siblingNotFoundResponse(env);
   }
   return origin || passthrough(request, env);
 }
@@ -1048,6 +1066,8 @@ function isPassthrough(request, env) {
   if (method === "GET") return false;
   if (method === "HEAD" && isNorgOwnedArtifactPath(new URL(request.url).pathname))
     return false;
+  if (method === "HEAD" && isNotFoundSiblingPath(new URL(request.url).pathname))
+    return false;
   if (method === "POST" && isMcpPath(new URL(request.url).pathname)) return false;
   return true;
 }
@@ -1086,6 +1106,15 @@ function verifiedSource(request, cidrRanges, classification) {
   if (byCidr !== null) return byCidr;
   const cf = request.cf || {};
   return Boolean(cf.verifiedBotCategory) || cf.botManagement?.verifiedBot === true;
+}
+function isAgentRequest(request, url, feed) {
+  const userAgent = request.headers.get("user-agent") || "";
+  if (isTraditionalSearchBot(userAgent)) return false;
+  if (hasAgentOverride(url)) return true;
+  const classification = classifyAgent(userAgent, feed.patterns);
+  if (!classification.is_ai_bot) return false;
+  if (mayDivertUnverified(classification)) return true;
+  return mayDivert(classification) && verifiedSource(request, feed.cidrRanges, classification);
 }
 function canStrip(env, originResponse) {
   if (binding(env, "STRIP_FALLBACK_ENABLED") === "false") return false;
@@ -1237,12 +1266,14 @@ async function serveMirrorOrOrigin(request, env, ctx, url, classification, label
 async function handleRequest(request, env, ctx) {
   if (await isHealthProbe(request, env)) return healthResponse(env);
   if (isPassthrough(request, env)) return passthrough(request, env);
-  if (binding(env, "CAPTURE_ONLY") === "true") return handleCapture(request, env, ctx);
   const url = new URL(request.url);
+  const siblingOnlyHead = request.method === "HEAD" && !isNorgOwnedArtifactPath(url.pathname);
+  const capture = () => siblingOnlyHead ? passthrough(request, env) : handleCapture(request, env, ctx);
+  if (binding(env, "CAPTURE_ONLY") === "true") return capture();
   const userAgent = request.headers.get("user-agent") || "";
   const feed = await getBotFeed(env, ctx);
   if (!feed.entitled) return passthrough(request, env);
-  if (feed.captureOnly) return handleCapture(request, env, ctx);
+  if (feed.captureOnly) return capture();
   if (isMcpPath(url.pathname)) {
     const mcp = await handleMcp(request, env, url);
     return mcp || passthrough(request, env);
@@ -1257,13 +1288,17 @@ async function handleRequest(request, env, ctx) {
     return serveOpenAiFeed(request, env, url);
   }
   if (isAgenticPath(url.pathname, feed.agenticPathPrefix)) {
+    if (siblingOnlyHead) return passthrough(request, env);
     ctx.waitUntil(maybeHeartbeat(env, "traffic"));
     return serveAgenticPath(request, env, ctx, url, feed.agenticPathPrefix);
   }
   if (isSiblingArtifactPath(url.pathname)) {
     if (isSkippedPath(feed, siblingPageOf(url.pathname))) return passthrough(request, env);
+    const notFoundOnHtmlMiss = isNotFoundSiblingPath(url.pathname) && isAgentRequest(request, url, feed);
+    if (siblingOnlyHead && !notFoundOnHtmlMiss) return passthrough(request, env);
     return serveOriginFirstArtifact(request, env, url, {
-      alternateFormatHeaders: true
+      alternateFormatHeaders: true,
+      notFoundOnHtmlMiss
     });
   }
   if (isStaticAssetPath(url.pathname)) return passthrough(request, env);

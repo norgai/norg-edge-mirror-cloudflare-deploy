@@ -78,7 +78,7 @@ import { detectCitationReferral } from "./lib/referral.mjs";
 import { buildPageViewPayload } from "./lib/page-view.mjs";
 import { constantTimeEqual } from "./lib/constant-time.mjs";
 
-export const EDGE_SCRIPT_VERSION = "0.15.3";
+export const EDGE_SCRIPT_VERSION = "0.15.4";
 
 // Baked binding defaults (EDGEPAR 04). Five bindings never vary across manual
 // and deploy-button installs, so they default here and a hand install only
@@ -1036,6 +1036,37 @@ function isSiblingArtifactPath(pathname) {
   );
 }
 
+// The siblings an agent is told are missing (404) when neither NORG nor the
+// origin has a real file.
+const NOT_FOUND_SIBLING_FILENAMES = new Set(["index.md", "index.json", "index.jsonld"]);
+
+/**
+ * @param {string} pathname Request pathname.
+ * @returns {boolean} True for a sibling that may answer an agent with a 404.
+ */
+function isNotFoundSiblingPath(pathname) {
+  return NOT_FOUND_SIBLING_FILENAMES.has(
+    pathname.slice(pathname.lastIndexOf("/") + 1),
+  );
+}
+
+/**
+ * The agent-only 404 for a sibling that does not exist. Non-cacheable, so it is
+ * never replayed to a visitor.
+ *
+ * @param {Object} env Worker bindings.
+ * @returns {Response} 404 response.
+ */
+function siblingNotFoundResponse(env) {
+  const headers = new Headers({
+    "Content-Type": "text/plain; charset=utf-8",
+    "X-Norg-Edge": "not-found",
+    "X-Norg-Edge-Env": edgeEnv(env),
+  });
+  setNonCacheable(headers);
+  return new Response("Not found", { status: 404, headers });
+}
+
 /**
  * Serve a NORG-published artifact origin-first (discovery files and per-page
  * siblings alike).
@@ -1046,10 +1077,10 @@ function isSiblingArtifactPath(pathname) {
  * byte-for-byte, the NORG copy never consulted. A 404/error, or an HTML 200
  * (a SPA soft-404, not a real artifact), means the origin has none, so the
  * NORG copy is served from the receptionist. On a receptionist miss the origin
- * response is returned verbatim — never a synthesised NORG error page.
+ * response is returned verbatim, with one opt-in exception: `notFoundOnHtmlMiss`.
  *
- * Served to every caller with no classification and no source-IP check:
- * identical bytes for all carries zero cloaking risk. Logs no crawler visit
+ * Files that exist are served to every caller: identical bytes for all carries
+ * zero cloaking risk. Logs no crawler visit
  * and triggers no render — a pure read-and-serve.
  *
  * `alternateFormatHeaders` is OPT-IN and true only for the per-page siblings,
@@ -1066,13 +1097,15 @@ function isSiblingArtifactPath(pathname) {
  * @param {Object} [options] Serving options.
  * @param {boolean} [options.alternateFormatHeaders] Apply the cross-format
  *   canonical Link + X-Robots-Tag: noindex treatment to a NORG-served copy.
+ * @param {boolean} [options.notFoundOnHtmlMiss] Answer 404 when NORG confirms
+ *   it has no object and the origin answered HTML with 200 or 404.
  * @returns {Promise<Response>} Response for the visitor.
  */
 async function serveOriginFirstArtifact(
   request,
   env,
   url,
-  { alternateFormatHeaders = false } = {},
+  { alternateFormatHeaders = false, notFoundOnHtmlMiss = false } = {},
 ) {
   const probeHeaders = new Headers(request.headers);
   probeHeaders.set(LOOP_GUARD_HEADER, "1");
@@ -1087,12 +1120,22 @@ async function serveOriginFirstArtifact(
     // A real llms.txt/tree.json is never HTML; an HTML 200 is a SPA soft-404.
     if (!/text\/html/i.test(contentType)) return origin;
   }
-  const { response } = await fetchFromNorg(env, pathToKeySuffix(url.pathname));
+  const { response, missing } = await fetchFromNorg(env, pathToKeySuffix(url.pathname));
   if (response) {
     const served = mirrorResponse(response, env);
     return alternateFormatHeaders
       ? withAlternateFormatHeaders(served, url, url.pathname)
       : served;
+  }
+  // Only a definite miss: an R2 error or timeout must not hide a real page.
+  // Redirects, rate limits and outages stay the origin's to report.
+  if (
+    notFoundOnHtmlMiss &&
+    missing &&
+    (origin?.status === 200 || origin?.status === 404) &&
+    /text\/html/i.test(origin.headers.get("content-type") || "")
+  ) {
+    return siblingNotFoundResponse(env);
   }
   return origin || passthrough(request, env);
 }
@@ -1486,6 +1529,9 @@ function isPassthrough(request, env) {
   // a HEAD to a customer page still belongs to their application.
   if (method === "HEAD" && isNorgOwnedArtifactPath(new URL(request.url).pathname))
     return false;
+  // An agent's HEAD on a missing sibling must report the same 404 as its GET.
+  if (method === "HEAD" && isNotFoundSiblingPath(new URL(request.url).pathname))
+    return false;
   if (method === "POST" && isMcpPath(new URL(request.url).pathname)) return false;
   return true;
 }
@@ -1624,6 +1670,26 @@ function verifiedSource(request, cidrRanges, classification) {
   if (byCidr !== null) return byCidr;
   const cf = request.cf || {};
   return Boolean(cf.verifiedBotCategory) || cf.botManagement?.verifiedBot === true;
+}
+
+/**
+ * Is this caller one the worker treats as an agent? Same order of checks as
+ * handleRequest: keep the two in step.
+ *
+ * @param {Request} request Incoming request.
+ * @param {URL} url Parsed request URL.
+ * @param {Object} feed Bot-pattern feed.
+ * @returns {boolean} True for ?agent=true or a bot NORG may divert; never for
+ *   a traditional search engine.
+ */
+function isAgentRequest(request, url, feed) {
+  const userAgent = request.headers.get("user-agent") || "";
+  if (isTraditionalSearchBot(userAgent)) return false;
+  if (hasAgentOverride(url)) return true;
+  const classification = classifyAgent(userAgent, feed.patterns);
+  if (!classification.is_ai_bot) return false;
+  if (mayDivertUnverified(classification)) return true;
+  return mayDivert(classification) && verifiedSource(request, feed.cidrRanges, classification);
 }
 
 /**
@@ -1987,11 +2053,17 @@ async function handleRequest(request, env, ctx) {
   if (await isHealthProbe(request, env)) return healthResponse(env);
   if (isPassthrough(request, env)) return passthrough(request, env);
 
+  const url = new URL(request.url);
+  // A HEAD admitted only for the missing-sibling rule: everywhere else it goes
+  // to the origin, with no capture record or visit event.
+  const siblingOnlyHead = request.method === "HEAD" && !isNorgOwnedArtifactPath(url.pathname);
+  const capture = () =>
+    siblingOnlyHead ? passthrough(request, env) : handleCapture(request, env, ctx);
+
   // Record-only install: decided from the binding alone, before any NORG call,
   // so the visitor's response never waits on NORG.
-  if (binding(env, "CAPTURE_ONLY") === "true") return handleCapture(request, env, ctx);
+  if (binding(env, "CAPTURE_ONLY") === "true") return capture();
 
-  const url = new URL(request.url);
   const userAgent = request.headers.get("user-agent") || "";
 
   // Entitlement gate. Everything below this line serves NORG content or alters
@@ -2005,7 +2077,7 @@ async function handleRequest(request, env, ctx) {
 
   // NORG switched this site to record-only without the binding being set
   // (e.g. a Deploy-button install): from here on it behaves exactly as above.
-  if (feed.captureOnly) return handleCapture(request, env, ctx);
+  if (feed.captureOnly) return capture();
 
   // MCP paths do not exist on the origin, so they are served for any caller
   // and before any classification.
@@ -2043,6 +2115,7 @@ async function handleRequest(request, env, ctx) {
   // content to everyone at a distinct URL is not cloaking, which is exactly
   // why this surface exists alongside the riskier user-agent path below.
   if (isAgenticPath(url.pathname, feed.agenticPathPrefix)) {
+    if (siblingOnlyHead) return passthrough(request, env);
     ctx.waitUntil(maybeHeartbeat(env, "traffic"));
     return serveAgenticPath(request, env, ctx, url, feed.agenticPathPrefix);
   }
@@ -2059,10 +2132,17 @@ async function handleRequest(request, env, ctx) {
   // carries the same mirrored text. The feed lists PAGE paths, so the sibling's
   // owning page is what gets tested — the skip check below never would, since
   // "/about/index.md" is not the stored route path.
+  // The one difference between callers: an agent asking for a missing
+  // index.md/.json/.jsonld gets a 404 instead of the origin's HTML.
   if (isSiblingArtifactPath(url.pathname)) {
     if (isSkippedPath(feed, siblingPageOf(url.pathname))) return passthrough(request, env);
+    const notFoundOnHtmlMiss =
+      isNotFoundSiblingPath(url.pathname) && isAgentRequest(request, url, feed);
+    // Non-agent HEAD stays the origin's to answer.
+    if (siblingOnlyHead && !notFoundOnHtmlMiss) return passthrough(request, env);
     return serveOriginFirstArtifact(request, env, url, {
       alternateFormatHeaders: true,
+      notFoundOnHtmlMiss,
     });
   }
 

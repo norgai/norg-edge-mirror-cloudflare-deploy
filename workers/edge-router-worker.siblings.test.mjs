@@ -270,3 +270,179 @@ test("an unpublished sibling falls through to the customer's origin", async () =
   assert.equal(await response.text(), "origin body");
   assert.equal(response.headers.get("X-Norg-Edge"), null);
 });
+
+// ---------------------------------------------------------------------------
+// A missing index.md/.json/.jsonld is a 404 for agents, not the SPA shell.
+// ---------------------------------------------------------------------------
+const DEEPSEEK = "Mozilla/5.0 (compatible; DeepSeekBot/1.0)";
+const CLAUDEBOT = "Mozilla/5.0 (compatible; ClaudeBot/1.0)";
+const GOOGLEBOT = "Mozilla/5.0 (compatible; Googlebot/2.1)";
+
+function policyRoute(extra = {}, status = 200) {
+  const pattern = (name, policy) => ({
+    pattern: name,
+    company: name,
+    purpose: "training",
+    serving_policy: policy,
+  });
+  return [
+    "/api/v1/edge/bot-patterns",
+    async () =>
+      new Response(
+        JSON.stringify({
+          patterns: [
+            pattern("gptbot", "divert"),
+            pattern("deepseekbot", "divert_unverified"),
+            pattern("claudebot", "never_divert"),
+          ],
+          cache_ttl: 3600,
+          cidr_ranges: {},
+          ...extra,
+        }),
+        { status, headers: { "content-type": "application/json" } },
+      ),
+  ];
+}
+
+const reply = (body, status, type) => async () =>
+  new Response(body, { status, headers: { "content-type": type } });
+const r2Miss = ["r2.norg.test", reply("nope", 404, "text/plain")];
+const originRoute = (status, type, body = "origin body") => [
+  "customer.com",
+  reply(body, status, type),
+];
+
+async function get(path, userAgent = GPTBOT) {
+  const response = await handleRequest(req(path, userAgent), env, ctx);
+  await drain();
+  return response;
+}
+
+async function assertOrigin(response, status = 200, label = "") {
+  assert.equal(response.status, status, label);
+  assert.equal(response.headers.get("X-Norg-Edge"), null, label);
+  assert.equal(await response.text(), "origin body", label);
+}
+
+test("a verified agent gets a non-cacheable 404 for each missing sibling", async () => {
+  installFetch([policyRoute(), r2Miss]);
+  for (const path of ["/pricing/index.md", "/pricing/index.json", "/pricing/index.jsonld", "/index.md"]) {
+    const response = await get(path);
+    assert.equal(response.status, 404, path);
+    assert.equal(response.headers.get("X-Norg-Edge"), "not-found");
+    assert.equal(response.headers.get("Cache-Control"), "private, no-store");
+    assert.equal(response.headers.get("CDN-Cache-Control"), "private, no-store");
+    assert.equal(response.headers.get("Location"), null);
+    assert.equal(await response.text(), "Not found");
+  }
+});
+
+test("?agent=true, divert_unverified and an HTML 404 origin also give the 404", async () => {
+  installFetch([policyRoute(), r2Miss]);
+  assert.equal((await get("/pricing/index.md?agent=true", BROWSER)).status, 404);
+  assert.equal((await get("/pricing/index.md", DEEPSEEK)).headers.get("X-Norg-Edge"), "not-found");
+  installFetch([policyRoute(), r2Miss, originRoute(404, "text/html")]);
+  assert.equal((await get("/pricing/index.md")).headers.get("X-Norg-Edge"), "not-found");
+});
+
+test("an agent still gets a sibling that exists in R2", async () => {
+  const response = await get("/pricing/index.md");
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "body");
+});
+
+test("an agent gets the origin's own non-HTML response unchanged", async () => {
+  installFetch([policyRoute(), r2Miss, originRoute(200, "text/markdown")]);
+  await assertOrigin(await get("/pricing/index.md"));
+  installFetch([policyRoute(), r2Miss, originRoute(404, "application/json")]);
+  await assertOrigin(await get("/pricing/index.json"), 404);
+});
+
+test("non-agents get the origin response unchanged", async () => {
+  installFetch([policyRoute(), r2Miss]);
+  await assertOrigin(await get("/pricing/index.md", BROWSER), 200, "browser");
+  await assertOrigin(await get("/pricing/index.md", CLAUDEBOT), 200, "never_divert");
+  await assertOrigin(await get("/pricing/index.md?agent=true", GOOGLEBOT), 200, "search engine");
+  const unverified = req("/pricing/index.md");
+  unverified.cf = {};
+  await assertOrigin(await handleRequest(unverified, env, ctx), 200, "unverified source");
+});
+
+test("an unconfirmed R2 miss or another origin status never gives the 404", async () => {
+  installFetch([policyRoute(), ["r2.norg.test", reply("err", 500, "text/plain")]]);
+  await assertOrigin(await get("/pricing/index.md"));
+  const throws = async () => {
+    throw new Error("timeout");
+  };
+  installFetch([policyRoute(), ["r2.norg.test", throws]]);
+  await assertOrigin(await get("/pricing/index.md"));
+  for (const status of [301, 403, 500, 503]) {
+    installFetch([policyRoute(), r2Miss, originRoute(status, "text/html")]);
+    await assertOrigin(await get("/pricing/index.md"), status, `origin ${status}`);
+  }
+});
+
+test("a failed origin probe never gives the 404", async () => {
+  let probes = 0;
+  const flaky = async () => {
+    probes += 1;
+    if (probes === 1) throw new Error("origin down");
+    return new Response("origin body", { status: 200, headers: { "content-type": "text/html" } });
+  };
+  installFetch([policyRoute(), r2Miss, ["customer.com", flaky]]);
+  await assertOrigin(await get("/pricing/index.md"));
+});
+
+test("unlisted siblings, discovery files, skipped pages and unentitled installs are unchanged", async () => {
+  installFetch([policyRoute({ skip_paths: ["/about"] }), r2Miss]);
+  for (const path of ["/pricing/webmcp.js", "/pricing/index.pdf", "/pricing/index.openai.json", "/llms.txt", "/about/index.md"]) {
+    await assertOrigin(await get(path), 200, path);
+  }
+  handleRequest = await loadColdIsolate();
+  globalThis.caches = { default: new FakeCache() };
+  installFetch([policyRoute({}, 401), r2Miss]);
+  await assertOrigin(await get("/pricing/index.md"), 200, "unentitled");
+});
+
+// HEAD goes through the entry point, which is what strips the body.
+async function head(path, userAgent = GPTBOT, extraEnv = {}) {
+  const { default: worker } = await import(`./edge-router-worker.js?head=${(moduleCounter += 1)}`);
+  const request = new Request(`https://customer.com${path}`, {
+    method: "HEAD",
+    headers: { "user-agent": userAgent },
+  });
+  request.cf = VERIFIED_CF;
+  globalThis.caches = { default: new FakeCache() };
+  const response = await worker.fetch(request, { ...env, ...extraEnv }, ctx);
+  await drain();
+  return response;
+}
+
+test("an agent HEAD reports the same status and headers as GET, with no body", async () => {
+  installFetch([policyRoute(), r2Miss]);
+  const missing = await head("/pricing/index.md");
+  assert.equal(missing.status, 404);
+  assert.equal(await missing.text(), "");
+  installFetch([policyRoute(), contentRoute()]);
+  const hit = await head("/pricing/index.md");
+  assert.equal(hit.status, 200);
+  assert.equal(await hit.text(), "");
+  assert.deepEqual([...hit.headers], [...(await get("/pricing/index.md")).headers]);
+});
+
+test("other HEAD requests still go to the origin and record nothing", async () => {
+  const cases = [
+    ["browser", policyRoute(), "/pricing/index.md", BROWSER, {}],
+    ["agentic subtree", policyRoute({ agentic_path_prefix: "/ai" }), "/ai/pricing/index.md", GPTBOT, {}],
+    ["capture binding", policyRoute(), "/pricing/index.md", GPTBOT, { CAPTURE_ONLY: "true" }],
+    ["capture feed", policyRoute({ capture_only: true }), "/pricing/index.md", GPTBOT, {}],
+  ];
+  for (const [label, feedRoute, path, userAgent, extraEnv] of cases) {
+    calls = [];
+    installFetch([feedRoute, r2Miss]);
+    const response = await head(path, userAgent, extraEnv);
+    assert.equal(response.status, 200, label);
+    assert.equal(response.headers.get("X-Norg-Edge"), null, label);
+    assert.ok(!calls.some((c) => /\/edge\/(events|page-views)|r2\.norg\.test/.test(c.url)), label);
+  }
+});
