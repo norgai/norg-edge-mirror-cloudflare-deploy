@@ -446,3 +446,22 @@ test("other HEAD requests still go to the origin and record nothing", async () =
     assert.ok(!calls.some((c) => /\/edge\/(events|page-views)|r2\.norg\.test/.test(c.url)), label);
   }
 });
+
+// Coverage: Content-Type is case-insensitive and may carry parameters.
+test("a mixed-case HTML content type with a charset still gives the 404", async () => {
+  installFetch([policyRoute(), r2Miss, originRoute(200, "Text/HTML; charset=UTF-8")]);
+  // spec: the origin "answers text/html", however it spells it.
+  assert.equal((await get("/pricing/index.md")).status, 404);
+});
+
+// Coverage: `curl -I` with the override, and the skip list, apply to HEAD too.
+test("HEAD honours ?agent=true and the per-page skip", async () => {
+  installFetch([policyRoute(), r2Miss]);
+  // spec: an agent HEAD reports the same status as GET.
+  assert.equal((await head("/pricing/index.md?agent=true", BROWSER)).status, 404);
+  installFetch([policyRoute({ skip_paths: ["/about"] }), r2Miss]);
+  // spec: a skipped page's siblings stay the origin's.
+  const skipped = await head("/about/index.md");
+  assert.equal(skipped.status, 200);
+  assert.equal(skipped.headers.get("X-Norg-Edge"), null);
+});
