@@ -325,6 +325,7 @@ async function assertOrigin(response, status = 200, label = "") {
 }
 
 test("a verified agent gets a non-cacheable 404 for each missing sibling", async () => {
+  // spec: a missing file with an SPA origin is a 404, not cacheable, with no redirect.
   installFetch([policyRoute(), r2Miss]);
   for (const path of ["/pricing/index.md", "/pricing/index.json", "/pricing/index.jsonld", "/index.md"]) {
     const response = await get(path);
@@ -338,6 +339,7 @@ test("a verified agent gets a non-cacheable 404 for each missing sibling", async
 });
 
 test("?agent=true, divert_unverified and an HTML 404 origin also give the 404", async () => {
+  // spec: ?agent=true and divert_unverified callers are agents; HTML 404 counts too.
   installFetch([policyRoute(), r2Miss]);
   assert.equal((await get("/pricing/index.md?agent=true", BROWSER)).status, 404);
   assert.equal((await get("/pricing/index.md", DEEPSEEK)).headers.get("X-Norg-Edge"), "not-found");
@@ -346,12 +348,14 @@ test("?agent=true, divert_unverified and an HTML 404 origin also give the 404", 
 });
 
 test("an agent still gets a sibling that exists in R2", async () => {
+  // spec: a file that exists in R2 is served with 200 and its own body.
   const response = await get("/pricing/index.md");
   assert.equal(response.status, 200);
   assert.equal(await response.text(), "body");
 });
 
 test("an agent gets the origin's own non-HTML response unchanged", async () => {
+  // spec: a genuine non-HTML origin response passes through.
   installFetch([policyRoute(), r2Miss, originRoute(200, "text/markdown")]);
   await assertOrigin(await get("/pricing/index.md"));
   installFetch([policyRoute(), r2Miss, originRoute(404, "application/json")]);
@@ -359,6 +363,7 @@ test("an agent gets the origin's own non-HTML response unchanged", async () => {
 });
 
 test("non-agents get the origin response unchanged", async () => {
+  // spec: non-agents and search engines see unchanged origin behaviour.
   installFetch([policyRoute(), r2Miss]);
   await assertOrigin(await get("/pricing/index.md", BROWSER), 200, "browser");
   await assertOrigin(await get("/pricing/index.md", CLAUDEBOT), 200, "never_divert");
@@ -369,6 +374,7 @@ test("non-agents get the origin response unchanged", async () => {
 });
 
 test("an unconfirmed R2 miss or another origin status never gives the 404", async () => {
+  // spec: only a confirmed miss with HTML 200 or 404 gives the worker 404.
   installFetch([policyRoute(), ["r2.norg.test", reply("err", 500, "text/plain")]]);
   await assertOrigin(await get("/pricing/index.md"));
   const throws = async () => {
@@ -383,6 +389,7 @@ test("an unconfirmed R2 miss or another origin status never gives the 404", asyn
 });
 
 test("a failed origin probe never gives the 404", async () => {
+  // spec: with no origin response to judge, behaviour is unchanged.
   let probes = 0;
   const flaky = async () => {
     probes += 1;
@@ -394,6 +401,7 @@ test("a failed origin probe never gives the 404", async () => {
 });
 
 test("unlisted siblings, discovery files, skipped pages and unentitled installs are unchanged", async () => {
+  // spec: only index.md, index.json and index.jsonld change.
   installFetch([policyRoute({ skip_paths: ["/about"] }), r2Miss]);
   for (const path of ["/pricing/webmcp.js", "/pricing/index.pdf", "/pricing/index.openai.json", "/llms.txt", "/about/index.md"]) {
     await assertOrigin(await get(path), 200, path);
@@ -419,6 +427,7 @@ async function head(path, userAgent = GPTBOT, extraEnv = {}) {
 }
 
 test("an agent HEAD reports the same status and headers as GET, with no body", async () => {
+  // spec: HEAD matches GET for agents.
   installFetch([policyRoute(), r2Miss]);
   const missing = await head("/pricing/index.md");
   assert.equal(missing.status, 404);
@@ -431,6 +440,7 @@ test("an agent HEAD reports the same status and headers as GET, with no body", a
 });
 
 test("other HEAD requests still go to the origin and record nothing", async () => {
+  // spec: all other HEAD behaviour is unchanged.
   const cases = [
     ["browser", policyRoute(), "/pricing/index.md", BROWSER, {}],
     ["agentic subtree", policyRoute({ agentic_path_prefix: "/ai" }), "/ai/pricing/index.md", GPTBOT, {}],
