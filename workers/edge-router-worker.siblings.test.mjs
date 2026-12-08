@@ -432,6 +432,8 @@ test("an agent HEAD reports the same status and headers as GET, with no body", a
   const missing = await head("/pricing/index.md");
   assert.equal(missing.status, 404);
   assert.equal(await missing.text(), "");
+  // spec: the missing-file HEAD carries the same headers as its GET.
+  assert.deepEqual([...missing.headers], [...(await get("/pricing/index.md")).headers]);
   installFetch([policyRoute(), contentRoute()]);
   const hit = await head("/pricing/index.md");
   assert.equal(hit.status, 200);
