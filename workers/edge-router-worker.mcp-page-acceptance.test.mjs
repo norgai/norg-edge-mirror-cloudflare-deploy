@@ -305,6 +305,15 @@ test("shell characters in the path are percent-encoded in the address and the co
   assert.ok(!text.includes("$(id)") && !text.includes(";x"));
 });
 
+test("encoding the address shown changes neither the manifest looked up nor an encoded path", async () => {
+  const { text } = await drive("/caf%C3%A9-(menu)/mcp");
+  // Coverage: the manifest is stored under the path as requested.
+  assert.ok(norgContentCalls.some((url) => url.endsWith("/caf%C3%A9-(menu)/mcp.json")));
+  // Contract: "percent-encode every pathname character outside A-Z a-z 0-9 - . _ ~ / %"
+  assert.ok(text.includes('<p class="endpoint">https://shop.example/caf%C3%A9-%28menu%29/mcp</p>'));
+  assert.ok(!text.includes(NOTICE));
+});
+
 test("POST /mcp still falls back to the customer's site when NORG fails", async () => {
   mcp = () => new Response("{}", { status: 503 });
   const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });
