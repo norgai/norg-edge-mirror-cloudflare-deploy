@@ -32,8 +32,9 @@ which is what CI runs (`node --test workers/*.test.mjs`).
 | AC24 | Version 0.16.0 | `origin-binding`: the health probe reports origin_binding: true... |
 | AC25 | Fresh bundle | `bundle`: node build.mjs leaves src/ unchanged |
 
-Edge cases beyond the criteria: switched-off, capture-only and refused installs; a query string; a failing
-cache or unusable cache entry; an install with no site id; visitor credentials never sent to the public MCP.
+Edge cases beyond the criteria: switched-off, capture-only and refused installs; a query string; shell
+characters in the path; a failing cache or unusable cache entry; an install with no site id; visitor
+credentials never sent to the public MCP.
 
 Not covered here: the live public MCP's reply format, a real Cloudflare runtime, and how the page looks in a
 browser. To check the page by eye, serve the bundle with stubbed NORG endpoints and open `/mcp` once with a

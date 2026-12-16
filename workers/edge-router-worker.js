@@ -1474,6 +1474,23 @@ async function getMcpCatalog(env) {
 }
 
 /**
+ * Percent-encode the characters a shell would act on in a request path.
+ *
+ * The page prints its address inside a command to copy and paste. URL parsing
+ * leaves characters such as $ ( ) ; & and | as they are, and HTML escaping does
+ * not stop a shell from running them.
+ *
+ * @param {string} pathname Request pathname, as parsed by URL (so ASCII only).
+ * @returns {string} The same path, safe to paste unquoted.
+ */
+function shellSafePath(pathname) {
+  return pathname.replace(
+    /[^\w\-.~/%]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`,
+  );
+}
+
+/**
  * Serve the HTML page for a browser at "/mcp" or "<page>/mcp".
  *
  * The manifest decides whether NORG owns the path: a definite 404 leaves it to
@@ -1495,7 +1512,7 @@ async function serveMcpPage(env, ctx, url, suffix) {
 
   const loaded = manifest ? await catalogPending : null;
   const html = buildMcpDiscoveryHtml({
-    endpointUrl: `${url.origin}${url.pathname}`,
+    endpointUrl: `${url.origin}${shellSafePath(url.pathname)}`,
     protocolVersion: MCP_PAGE_PROTOCOL_VERSION,
     ...(loaded ? loaded.catalog : { unavailable: true }),
   });

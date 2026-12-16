@@ -294,6 +294,17 @@ test("a query string still gets the page, and is left out of the address shown",
   assert.ok(!text.includes("utm_source"));
 });
 
+test("shell characters in the path are percent-encoded in the address and the command", async () => {
+  manifest = () => new Response("{}", { status: 500 }); // the notice page answers for any path
+  const { text } = await drive("/a&b/$(id);x|y'!*/mcp");
+  const name = "%24%28id%29%3Bx%7Cy%27%21%2A"; // RFC 3986 percent-encoding, by hand
+  const address = `https://shop.example/a%26b/${name}/mcp`;
+  assert.ok(text.includes(NOTICE));
+  assert.ok(text.includes(`<p class="endpoint">${address}</p>`));
+  assert.ok(text.includes(`claude mcp add ${name} \\\n  --transport http ${address}</code>`));
+  assert.ok(!text.includes("$(id)") && !text.includes(";x"));
+});
+
 test("POST /mcp still falls back to the customer's site when NORG fails", async () => {
   mcp = () => new Response("{}", { status: 503 });
   const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" });

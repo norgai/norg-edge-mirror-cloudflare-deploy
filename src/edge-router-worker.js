@@ -1243,6 +1243,12 @@ async function getMcpCatalog(env) {
     return null;
   }
 }
+function shellSafePath(pathname) {
+  return pathname.replace(
+    /[^\w\-.~/%]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`
+  );
+}
 async function serveMcpPage(env, ctx, url, suffix) {
   const catalogPending = getMcpCatalog(env);
   const { response: manifest, missing } = await fetchFromNorg(env, suffix);
@@ -1250,7 +1256,7 @@ async function serveMcpPage(env, ctx, url, suffix) {
   if (manifest?.body) ctx.waitUntil(manifest.body.cancel());
   const loaded = manifest ? await catalogPending : null;
   const html = buildMcpDiscoveryHtml({
-    endpointUrl: `${url.origin}${url.pathname}`,
+    endpointUrl: `${url.origin}${shellSafePath(url.pathname)}`,
     protocolVersion: MCP_PAGE_PROTOCOL_VERSION,
     ...loaded ? loaded.catalog : { unavailable: true }
   });
