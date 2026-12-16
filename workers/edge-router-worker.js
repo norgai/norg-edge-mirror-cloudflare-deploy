@@ -21,7 +21,9 @@
  *
  *  1. THIS MUST NEVER BREAK THE CUSTOMER'S SITE. Every failure path — NORG API
  *     down, R2 unreachable, a bug in this file — ends at the origin response.
- *     The top-level catch is load-bearing, not decoration.
+ *     The top-level catch is load-bearing, not decoration. One exception: a
+ *     browser opening /mcp during a NORG error gets NORG's page with a notice
+ *     (serveMcpPage); a definite "not published" still ends at the origin.
  *
  *  2. SEARCH ENGINES ARE NOT AI AGENTS. Googlebot and friends always get the
  *     origin. Serving them different content than humans is cloaking and would
@@ -73,12 +75,14 @@ import {
 import { pathToKeySuffix } from "./lib/r2-content.mjs";
 import { withAlternateFormatHeaders } from "./lib/alternate-format.mjs";
 import { cidrContains, cidrVerdictFor } from "./lib/cidr.mjs";
+import { loadMcpCatalog } from "./lib/mcp-catalog.mjs";
 import { mcpForwardHeaders } from "./lib/mcp-forward.mjs";
+import { buildMcpDiscoveryHtml } from "./lib/mcp-page.mjs";
 import { detectCitationReferral } from "./lib/referral.mjs";
 import { buildPageViewPayload } from "./lib/page-view.mjs";
 import { constantTimeEqual } from "./lib/constant-time.mjs";
 
-export const EDGE_SCRIPT_VERSION = "0.15.4";
+export const EDGE_SCRIPT_VERSION = "0.16.0";
 
 // Baked binding defaults (EDGEPAR 04). Five bindings never vary across manual
 // and deploy-button installs, so they default here and a hand install only
@@ -151,6 +155,12 @@ const MIRROR_FETCH_TIMEOUT_MS = 4000;
 const PATTERN_FETCH_TIMEOUT_MS = 5000;
 const CONTROL_CALL_TIMEOUT_MS = 3000;
 const MCP_FORWARD_TIMEOUT_MS = 3000;
+
+// The HTML page at GET /mcp. Its catalog is cached because the public MCP's
+// per-site rate allowance is shared with real MCP clients.
+const MCP_PAGE_PROTOCOL_VERSION = "2025-03-26";
+const MCP_CATALOG_CACHE_KEY_PREFIX = "https://norg-edge.internal/mcp-catalog/";
+const MCP_CATALOG_TTL_SECONDS = 300;
 
 // Mirror serves ARE cached on the customer's own CF edge — but never under the
 // customer URL. The key is a SYNTHETIC internal URL folding SITE_ID + a per-site
@@ -1360,12 +1370,16 @@ function isMcpPath(pathname) {
  * working (rule 1). The POST request is cloned before forwarding so its
  * one-shot body survives for the origin fallback when NORG cannot serve it.
  *
+ * A browser (Accept: text/html) on a path ending "/mcp" gets an HTML page
+ * instead of the JSON manifest.
+ *
  * @param {Request} request Incoming request.
  * @param {Object} env Worker bindings.
+ * @param {Object} ctx Execution context.
  * @param {URL} url Parsed request URL.
  * @returns {Promise<?Response>} Response, or null to fall through to origin.
  */
-async function handleMcp(request, env, url) {
+async function handleMcp(request, env, ctx, url) {
   if (request.method === "POST") return forwardMcpToNorg(request.clone(), env, url);
   // GET and HEAD share the descriptor lookup; the entry point drops the body
   // for HEAD, so both report the same status and headers.
@@ -1381,6 +1395,11 @@ async function handleMcp(request, env, url) {
       ? url.pathname
       : `${url.pathname.replace(/\/(mcp|sse)$/, "")}/mcp.json`;
 
+  const accept = (request.headers.get("accept") || "").toLowerCase();
+  if (url.pathname.endsWith("/mcp") && accept.includes("text/html")) {
+    return serveMcpPage(env, ctx, url, suffix);
+  }
+
   const { response } = await fetchFromNorg(env, suffix);
   if (!response) return null;
 
@@ -1388,6 +1407,119 @@ async function handleMcp(request, env, url) {
   headers.set("Content-Type", "application/json");
   headers.set("X-Norg-Edge", "mcp");
   return new Response(response.body, { status: 200, headers });
+}
+
+/**
+ * The colo Cache API key for this site's MCP catalog.
+ *
+ * Folds SITE_ID for the same reason as feedCacheKey: caches.default is shared
+ * by every site on the zone.
+ *
+ * @param {Object} env Worker bindings.
+ * @returns {?string} Synthetic cache URL, or null (do not cache) without a SITE_ID.
+ */
+function mcpCatalogCacheKey(env) {
+  return env.SITE_ID
+    ? `${MCP_CATALOG_CACHE_KEY_PREFIX}${encodeURIComponent(env.SITE_ID)}`
+    : null;
+}
+
+/**
+ * Read this site's cached MCP catalog, treating an unusable entry as a miss.
+ *
+ * @param {Object} env Worker bindings.
+ * @returns {Promise<?{tools: Array, skills: Array}>} Catalog, or null on a miss.
+ */
+async function readCachedMcpCatalog(env) {
+  const key = mcpCatalogCacheKey(env);
+  const hit = key && (await readResponseCache(caches.default, key));
+  if (!hit) return null;
+  try {
+    const catalog = await hit.json();
+    const usable = catalog?.tools?.length && Array.isArray(catalog.skills);
+    return usable ? catalog : null;
+  } catch (e) {
+    console.error("norg edge mcp catalog cache entry unreadable", e);
+    return null;
+  }
+}
+
+/**
+ * Get the tools and public skills NORG's public MCP serves for this site.
+ *
+ * Never rejects, because serveMcpPage can return without awaiting it. Sends
+ * only this install's own credentials, never a visitor's headers.
+ *
+ * @param {Object} env Worker bindings.
+ * @returns {Promise<?{catalog: Object, fresh: boolean}>} The catalog, with
+ *   fresh true when it did not come from the cache; null when unavailable.
+ */
+async function getMcpCatalog(env) {
+  try {
+    const cached = await readCachedMcpCatalog(env);
+    if (cached) return { catalog: cached, fresh: false };
+    const catalog = await loadMcpCatalog({
+      endpoint: `${binding(env, "NORG_API_URL")}/public-mcp/`,
+      headers: {
+        ...controlHeaders(env),
+        Accept: "application/json, text/event-stream",
+      },
+      timeoutMs: MCP_FORWARD_TIMEOUT_MS,
+    });
+    return { catalog, fresh: true };
+  } catch (e) {
+    console.error("norg edge mcp catalog failed", e);
+    return null;
+  }
+}
+
+/**
+ * Serve the HTML page for a browser at "/mcp" or "<page>/mcp".
+ *
+ * The manifest decides whether NORG owns the path: a definite 404 leaves it to
+ * the origin. Any other failure still answers 200 with the connection steps
+ * and a notice, and caches nothing, so the next request can recover.
+ *
+ * @param {Object} env Worker bindings.
+ * @param {Object} ctx Execution context.
+ * @param {URL} url Parsed request URL.
+ * @param {string} suffix Key suffix of this path's manifest.
+ * @returns {Promise<?Response>} The page, or null to fall through to origin.
+ */
+async function serveMcpPage(env, ctx, url, suffix) {
+  const catalogPending = getMcpCatalog(env); // in parallel with the manifest
+  const { response: manifest, missing } = await fetchFromNorg(env, suffix);
+  if (missing) return null;
+  // Only the manifest's status matters here, so release its body.
+  if (manifest?.body) ctx.waitUntil(manifest.body.cancel());
+
+  const loaded = manifest ? await catalogPending : null;
+  const html = buildMcpDiscoveryHtml({
+    endpointUrl: `${url.origin}${url.pathname}`,
+    protocolVersion: MCP_PAGE_PROTOCOL_VERSION,
+    ...(loaded ? loaded.catalog : { unavailable: true }),
+  });
+
+  const key = mcpCatalogCacheKey(env);
+  if (loaded?.fresh && key) {
+    const entry = new Response(JSON.stringify(loaded.catalog), {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": `max-age=${MCP_CATALOG_TTL_SECONDS}`,
+      },
+    });
+    ctx.waitUntil(cacheResponseQuietly(caches.default, key, entry));
+  }
+
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": loaded ? "private, no-store" : "no-store",
+      Vary: "Accept",
+      "X-Norg-Edge": "mcp",
+    },
+  });
 }
 
 /**
@@ -2082,7 +2214,7 @@ async function handleRequest(request, env, ctx) {
   // MCP paths do not exist on the origin, so they are served for any caller
   // and before any classification.
   if (isMcpPath(url.pathname)) {
-    const mcp = await handleMcp(request, env, url);
+    const mcp = await handleMcp(request, env, ctx, url);
     return mcp || passthrough(request, env);
   }
 
@@ -2279,6 +2411,7 @@ export {
   cidrVerdict as __test_cidrVerdict,
   isPassthrough as __test_isPassthrough,
   isMcpPath as __test_isMcpPath,
+  buildMcpDiscoveryHtml as __test_buildMcpDiscoveryHtml,
   isDiscoveryPath as __test_isDiscoveryPath,
   serveOriginFirstArtifact as __test_serveOriginFirstArtifact,
   isSiblingArtifactPath as __test_isSiblingArtifactPath,
