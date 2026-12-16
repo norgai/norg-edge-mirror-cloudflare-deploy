@@ -164,6 +164,47 @@ test("each tool is shown with its own description and its own inputs", async () 
   assert.deepEqual(inputRows(tools.get_item), [["id", "integer", "required", "Key"]]);
 });
 
+test("an input's type is readable for unions and arrays, not only plain types", async () => {
+  const properties = {
+    any_of: { anyOf: [{ type: "string" }, { type: "null" }] },
+    one_of: { oneOf: [{ type: "integer" }, { type: "boolean" }] },
+    type_list: { type: ["string", "null"] },
+    list: { type: "array", items: { type: "integer" } },
+  };
+  sites.shop.tools = [{ name: "search", description: "d", inputSchema: { type: "object", properties } }];
+  const rows = inputRows(entries((await drive("/mcp")).text, "Tools").search);
+  // AC1: "each input with its type"; the wording is inputType's documented form, "string or null"
+  assert.deepEqual(rows.map(([name, type]) => [name, type]), [
+    ["any_of", "string or null"],
+    ["one_of", "integer or boolean"],
+    ["type_list", "string or null"],
+    ["list", "array of integer"],
+  ]);
+});
+
+test("markup in an input's name, type or description, or in a skill's name, is escaped", async () => {
+  const markup = "<img src=x onerror=alert(1)>";
+  const escaped = "&lt;img src=x onerror=alert(1)&gt;";
+  const properties = { [`name ${markup}`]: { type: `type ${markup}`, description: `about ${markup}` } };
+  sites.shop.tools = [{ name: "search", description: "d", inputSchema: { type: "object", properties } }];
+  sites.shop.skills = [{ uri: `skill://guide ${markup}/SKILL.md`, description: "d", text: "t" }];
+  const { text } = await drive("/mcp");
+  // AC21: "the text appears escaped"
+  for (const field of ["name", "type", "about", "guide"]) {
+    assert.ok(text.includes(`${field} ${escaped}`), `not escaped: ${field}`);
+  }
+  assert.ok(!text.includes("<img"));
+});
+
+test("a skill's leading frontmatter is left out, and the rest of its text is kept", async () => {
+  sites.shop.skills = [
+    { uri: "skill://guide/SKILL.md", description: "d", text: "---\nname: guide\n---\n# Guide\n\n---\nLast part.\n" },
+  ];
+  const { guide } = entries((await drive("/mcp")).text, "Skills");
+  // skillBody's contract: "Skill text without its leading YAML frontmatter"
+  assert.equal(/<pre class="skill">([\s\S]*?)<\/pre>/.exec(guide)[1], "# Guide\n\n---\nLast part.\n");
+});
+
 test("each public skill is shown under its URI name with its own description and text", async () => {
   sites.shop.skills = [
     { uri: "skill://public-directory-guide/SKILL.md", description: "How to browse", text: "# Browse\nStart here." },

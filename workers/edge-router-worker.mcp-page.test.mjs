@@ -421,7 +421,7 @@ for (const [target, path] of [["source", "./edge-router-worker.js"], ["bundle", 
       assertFullPage(await page());
     });
 
-    for (const entry of ["not json", "null", "{}", '{"tools":[],"skills":[]}']) {
+    for (const entry of ["not json", "null", "{}", '{"tools":[],"skills":[]}', '{"tools":[{"name":"old"}]}']) {
       test(`an unusable cache entry (${entry}) is replaced by live data`, async () => {
         cacheStore.set(`${CATALOG_KEY}${SITE}`, new Response(entry));
         assertFullPage(await page());
