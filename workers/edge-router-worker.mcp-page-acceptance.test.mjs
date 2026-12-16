@@ -305,6 +305,15 @@ test("shell characters in the path are percent-encoded in the address and the co
   assert.ok(!text.includes("$(id)") && !text.includes(";x"));
 });
 
+test("every other reserved character in the path is encoded, and unreserved ones are kept", async () => {
+  manifest = () => new Response("{}", { status: 500 });
+  const { text } = await drive("/[a],b=c@d:e+f/Az09-._~/mcp");
+  // RFC 3986 percent-encoding, by hand; the second segment is its whole unreserved set.
+  const address = "https://shop.example/%5Ba%5D%2Cb%3Dc%40d%3Ae%2Bf/Az09-._~/mcp";
+  assert.ok(text.includes(`<p class="endpoint">${address}</p>`));
+  assert.ok(text.includes(`--transport http ${address}</code>`));
+});
+
 test("encoding the address shown changes neither the manifest looked up nor an encoded path", async () => {
   const { text } = await drive("/caf%C3%A9-(menu)/mcp");
   // Coverage: the manifest is stored under the path as requested.
