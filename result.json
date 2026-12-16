@@ -1,0 +1,85 @@
+{
+  "summary": "Repo-level brief and preflight written. One CI job gates a change: 'Worker tests + bundle freshness' runs on every pull request with no path filter, and no job waits for a release bundle. The repo has no lint, format, typecheck, size, complexity, duplication or comment checks, so none were added. The preflight mirrors the job's static half (Node version, build guards, bundle freshness) and passes on the empty diff; every check caught its seeded violation. It does not run the worker tests, because CI runs them on the story PR; builders run them separately.",
+  "applicable_ci_jobs": [
+    {
+      "name": "Worker tests + bundle freshness",
+      "trigger": "story_pr",
+      "matched_paths_filter": null,
+      "triggering_file": ".github/workflows/ci.yml"
+    }
+  ],
+  "brief_file": "standards-brief.md",
+  "preflight_command": "bash standards-preflight.sh",
+  "tooling_verified": true,
+  "self_test": {
+    "base_sha": "a2db958f9a4061f9c949e7c0dd94f5969ef7ad65",
+    "seeded_sha": "c506d46f924d77063e5e72424f59d2bb0fa256bc",
+    "ran_at": "2026-12-16T19:54:02Z",
+    "script_sha": "84a598745deb1477e8411021219b3f64d6d6427b",
+    "clean_run": "pass",
+    "preflight_checks": [
+      "dirty-tree",
+      "diff-base",
+      "toolchain-node",
+      "build",
+      "bundle-fresh",
+      "read-only"
+    ],
+    "checks": [
+      {
+        "check": "dirty-tree",
+        "result": "caught"
+      },
+      {
+        "check": "diff-base",
+        "result": "caught"
+      },
+      {
+        "check": "toolchain-node",
+        "result": "caught"
+      },
+      {
+        "check": "build",
+        "result": "caught"
+      },
+      {
+        "check": "bundle-fresh",
+        "result": "caught"
+      },
+      {
+        "check": "read-only",
+        "result": "caught"
+      }
+    ]
+  },
+  "rules_digest": {
+    "node_version": "22",
+    "esbuild_version": "0.25.5",
+    "ci_timeout_minutes": 5,
+    "test_command": "node --test workers/*.test.mjs",
+    "build_command": "node build.mjs",
+    "bundle_must_be_fresh": true,
+    "bundle_import_free": true,
+    "forbidden_bundle_names": [
+      "CRAWLER_EVENT_SECRET",
+      "WORKER_AUTH_SECRET",
+      "R2_ACCESS_KEY_ID",
+      "R2_SECRET_ACCESS_KEY",
+      "INTERNAL_API_KEY",
+      "EDGE_BUCKET"
+    ],
+    "line_length": null,
+    "fn_lines_max": null,
+    "complexity_max": null,
+    "typecheck": null
+  },
+  "ci_source_commit": "a2db958f9a4061f9c949e7c0dd94f5969ef7ad65",
+  "provisioning_notes": [
+    "Installed Node 22.24.0 with nvm, because CI pins 22 and the host had only 24. The nvm default is still 24.",
+    "No package install is needed: npx fetches esbuild 0.25.5 on the first build, which needs network access.",
+    "The seeded checks used several commits in scratch worktrees, because dirty-tree, diff-base and a failed build each hide later checks. seeded_sha is the commit that seeded toolchain-node, bundle-fresh and read-only.",
+    "Both artifacts and .preflight-cache/ are listed in the repo's local git exclude file."
+  ],
+  "escalations": [],
+  "pass_notes": "Ran: clean preflight PASS (first run took 17 s); worker tests on Node 22.24.0, 288/288 pass; seeded runs for all 6 checks, including a forbidden name and a syntax error for build; the fast stage on the first seed printed PREFLIGHT-FAST: FAIL with the same failures. Scratch worktrees and the temporary branch were removed. Ruled out: lint, format, type, size or duplication gates (no config or CI step exists); release-bundle jobs (none); branch-root check (none in CI); branch protection on main (API says not protected). Traps: building outside the repo root changes the path comments in the bundle and looks stale; npm run check rewrites src/; npm install creates an untracked package-lock.json; default Homebrew node is broken. If standards-preflight.sh is edited, its hash changes and the self-test must be rerun."
+}
