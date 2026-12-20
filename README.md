@@ -29,11 +29,18 @@ decides who's asking:
 
 | Visitor | What they get |
 |---|---|
-| A person in a browser | Your site, byte-for-byte unchanged |
+| A person in a browser | Your site, byte-for-byte unchanged (agent search, below, is the one exception) |
 | Googlebot, Bingbot, and other web-index crawlers | Your site, byte-for-byte unchanged |
 | An AI agent (GPTBot, ClaudeBot, PerplexityBot, Google-Extended, …) asking for a page NORG has already rendered | The NORG render, fetched behind the scenes and served **at your own URL** — no redirect, the address bar never changes |
 | An AI agent asking for a page NORG hasn't rendered yet | Your own page, stripped down to the token-dense facts, while NORG is asked in the background to render it properly |
 | An AI agent whose source can't be verified (no published IP ranges, not Cloudflare-verified, e.g. DeepSeekBot) that NORG has explicitly opted in | The NORG render if one exists, otherwise your page unchanged — it never triggers a render, and its visits are reported separately from verified agents |
+
+**Agent search.** `GET` and `QUERY /.well-known/search` are answered for every
+caller. Your own reply wins when it is a `200` that is not HTML; otherwise NORG
+searches your published pages (`X-Norg-Edge: search`, `503` if NORG cannot be
+reached within 10 s). Turning agent search off for the site in NORG passes the
+path straight to your origin, as capture-only mode does. If you added a
+no-worker exclusion route under `/.well-known/`, search is off there.
 
 Two rules are built into the worker and have no off switch:
 
@@ -183,7 +190,7 @@ DuckDuckBot, Baiduspider, and YandexBot are always passed straight through.
 
 ```bash
 curl -s -H "x-norg-edge-check: <your-site-key>" https://your-domain.com/ | head -c 200
-# {"site_id":"…","version":"0.15.4","disabled":false,…,"origin_binding":false,"ts":…}
+# {"site_id":"…","version":"1.0.0","disabled":false,…,"origin_binding":false,"ts":…}
 ```
 
 A JSON response confirms the script is deployed, routed, and holding the

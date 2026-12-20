@@ -77,8 +77,9 @@ import { mcpForwardHeaders } from "./lib/mcp-forward.mjs";
 import { detectCitationReferral } from "./lib/referral.mjs";
 import { buildPageViewPayload } from "./lib/page-view.mjs";
 import { constantTimeEqual } from "./lib/constant-time.mjs";
+import { isAgentSearch, proxyAgentSearch } from "./lib/agent-search.mjs";
 
-export const EDGE_SCRIPT_VERSION = "0.15.4";
+export const EDGE_SCRIPT_VERSION = "1.0.0";
 
 // Baked binding defaults (EDGEPAR 04). Five bindings never vary across manual
 // and deploy-button installs, so they default here and a hand install only
@@ -439,6 +440,8 @@ async function readFeedBody(response) {
       // Record-only switch and the AI-referral (citation) toggle, both per site
       // and both column flips on NORG's side — no redeploy to change either.
       captureOnly: data.capture_only === true,
+      // Only an explicit false turns agent search off; a missing key is on.
+      agentSearchEnabled: data.agent_search?.enabled !== false,
       citationTrackingEnabled: data.citation_tracking_enabled === true,
       // Per-site content version (a publish bumps it) and the disabled-by-default
       // response-cache config both ride this feed — no extra round trip.
@@ -1083,6 +1086,9 @@ function siblingNotFoundResponse(env) {
  * zero cloaking risk. Logs no crawler visit
  * and triggers no render — a pure read-and-serve.
  *
+ * `serveMiss` replaces the receptionist as the NORG answer on a miss (agent
+ * search). The origin then probes a clone, so a QUERY body is still unread.
+ *
  * `alternateFormatHeaders` is OPT-IN and true only for the per-page siblings,
  * which are format variants of a page that exists. It must stay off for the
  * discovery files: deriveCanonicalUrl would read /tree.json and /graph.jsonld
@@ -1099,19 +1105,22 @@ function siblingNotFoundResponse(env) {
  *   canonical Link + X-Robots-Tag: noindex treatment to a NORG-served copy.
  * @param {boolean} [options.notFoundOnHtmlMiss] Answer 404 when NORG confirms
  *   it has no object and the origin answered HTML with 200 or 404.
+ * @param {Function} [options.serveMiss] Answers a miss instead of the
+ *   receptionist.
  * @returns {Promise<Response>} Response for the visitor.
  */
 async function serveOriginFirstArtifact(
   request,
   env,
   url,
-  { alternateFormatHeaders = false, notFoundOnHtmlMiss = false } = {},
+  { alternateFormatHeaders = false, notFoundOnHtmlMiss = false, serveMiss = null } = {},
 ) {
   const probeHeaders = new Headers(request.headers);
   probeHeaders.set(LOOP_GUARD_HEADER, "1");
   let origin = null;
   try {
-    origin = await passthrough(new Request(request, { headers: probeHeaders }), env);
+    const probe = serveMiss ? request.clone() : request;
+    origin = await passthrough(new Request(probe, { headers: probeHeaders }), env);
   } catch (e) {
     console.error("norg edge artifact origin probe failed", e);
   }
@@ -1120,6 +1129,7 @@ async function serveOriginFirstArtifact(
     // A real llms.txt/tree.json is never HTML; an HTML 200 is a SPA soft-404.
     if (!/text\/html/i.test(contentType)) return origin;
   }
+  if (serveMiss) return serveMiss();
   const { response, missing } = await fetchFromNorg(env, pathToKeySuffix(url.pathname));
   if (response) {
     const served = mirrorResponse(response, env);
@@ -1138,6 +1148,31 @@ async function serveOriginFirstArtifact(
     return siblingNotFoundResponse(env);
   }
   return origin || passthrough(request, env);
+}
+
+/**
+ * Answer GET|QUERY /.well-known/search: the customer's own reply first, NORG's
+ * search on a miss. A site that switched search off goes straight to the origin.
+ * No visit event is sent from here: the API records the one visit.
+ *
+ * @param {Request} request Incoming request.
+ * @param {Object} env Worker bindings.
+ * @param {URL} url Parsed request URL.
+ * @param {Object} feed Authenticated feed.
+ * @returns {Promise<Response>} Response for the visitor.
+ */
+async function serveAgentSearch(request, env, url, feed) {
+  if (feed.agentSearchEnabled === false) {
+    return passthrough(request, env);
+  }
+  return serveOriginFirstArtifact(request, env, url, {
+    serveMiss: () =>
+      proxyAgentSearch(request, url, {
+        apiUrl: binding(env, "NORG_API_URL"),
+        headers: controlHeaders(env),
+        classification: classifyAgent(request.headers.get("user-agent") || "", feed.patterns),
+      }),
+  });
 }
 
 /**
@@ -1518,8 +1553,8 @@ function isPassthrough(request, env) {
   if (binding(env, "EDGE_DISABLED") === "true") return true;
   if (request.headers.get(LOOP_GUARD_HEADER)) return true;
   if (request.headers.get("upgrade")) return true;
-  // MCP is the one surface that accepts POST (JSON-RPC transport); every
-  // other non-GET method belongs to the customer's application.
+  // MCP accepts POST (JSON-RPC transport) and agent search accepts QUERY;
+  // every other non-GET method belongs to the customer's application.
   const method = request.method;
   if (method === "GET") return false;
   // HEAD must answer with the SAME status and headers as GET (RFC 9110), and
@@ -1533,6 +1568,7 @@ function isPassthrough(request, env) {
   if (method === "HEAD" && isNotFoundSiblingPath(new URL(request.url).pathname))
     return false;
   if (method === "POST" && isMcpPath(new URL(request.url).pathname)) return false;
+  if (method === "QUERY" && isAgentSearch(method, new URL(request.url).pathname)) return false;
   return true;
 }
 
@@ -2078,6 +2114,11 @@ async function handleRequest(request, env, ctx) {
   // NORG switched this site to record-only without the binding being set
   // (e.g. a Deploy-button install): from here on it behaves exactly as above.
   if (feed.captureOnly) return capture();
+
+  // Agent search, for every caller, origin first.
+  if (isAgentSearch(request.method, url.pathname)) {
+    return serveAgentSearch(request, env, url, feed);
+  }
 
   // MCP paths do not exist on the origin, so they are served for any caller
   // and before any classification.
