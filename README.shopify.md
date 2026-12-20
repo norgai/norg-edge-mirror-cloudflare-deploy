@@ -369,10 +369,15 @@ below. To restore service immediately, set `EDGE_DISABLED` to `true`, or
 remove the route; your storefront is unaffected either way.
 
 **`/mcp` or `/.well-known/mcp.json` returns a Shopify 404 page**
-Same "not rendered yet" condition as above — it resolves the same way. Note
-Shopify also publishes its own MCP endpoint at `/api/mcp`; the two coexist —
-NORG's serves your mirrored content, Shopify's serves its commerce tools, and
-the worker never touches `/api/mcp`.
+Same "not rendered yet" condition as above — it resolves the same way. Once
+it is published, a browser opening `/mcp` gets a page with connection steps,
+tools and skills; every other client gets the JSON manifest.
+
+Shopify also publishes its own MCP endpoint at `/api/mcp`. NORG's serves your
+mirrored content; Shopify's serves its commerce tools. The worker handles any
+path ending in `/mcp`, so keep the `{your-shop-domain}/api/*` no-worker route
+(listed under the free-plan caveat below) in place: it is what leaves
+`/api/mcp` entirely to Shopify.
 
 ---
 
