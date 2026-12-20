@@ -192,6 +192,58 @@ function cidrVerdictFor(clientIp, cidrRanges, classification) {
   return sameFamily.some((cidr) => cidrContains(addr, cidr));
 }
 
+// workers/lib/mcp-catalog.mjs
+var SKILL_URI = /^skill:\/\/([^/]+)\/SKILL\.md$/;
+function eventStreamMessages(text) {
+  return text.replace(/\r\n?/g, "\n").split("\n\n").map(
+    (event) => event.split("\n").filter((line) => line.startsWith("data:")).map((line) => line.slice(5).replace(/^ /, "")).join("\n")
+  ).filter((data) => data.trim()).map((data) => JSON.parse(data));
+}
+function findReply(contentType, text, id) {
+  const messages = contentType.toLowerCase().includes("text/event-stream") ? eventStreamMessages(text) : [JSON.parse(text)];
+  return messages.find((m) => m?.id === id && (m.result || m.error)) || null;
+}
+async function loadMcpCatalog({ endpoint, headers, timeoutMs }) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let lastId = 0;
+  const call = async (method, params = {}) => {
+    const id = ++lastId;
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      signal: controller.signal
+    });
+    if (!response.ok) throw new Error(`${method} answered ${response.status}`);
+    const text = await response.text();
+    const reply = findReply(response.headers.get("content-type") || "", text, id);
+    if (!reply?.result) throw new Error(`${method} returned no result`);
+    return reply.result;
+  };
+  const readSkill = async ({ uri, description }) => {
+    const { contents } = await call("resources/read", { uri });
+    const text = contents?.find((part) => typeof part?.text === "string")?.text;
+    if (text === void 0) throw new Error("resources/read returned no text");
+    return { name: SKILL_URI.exec(uri)[1], description: description || "", text };
+  };
+  try {
+    const [{ tools }, { resources }] = await Promise.all([
+      call("tools/list"),
+      call("resources/list")
+    ]);
+    if (!Array.isArray(tools) || !tools.length) throw new Error("tools/list is empty");
+    if (!Array.isArray(resources)) throw new Error("resources/list has no list");
+    const skills = await Promise.all(
+      resources.filter((resource) => SKILL_URI.test(resource?.uri)).map(readSkill)
+    );
+    return { tools, skills };
+  } finally {
+    clearTimeout(timer);
+    controller.abort();
+  }
+}
+
 // workers/lib/mcp-forward.mjs
 var MCP_FORWARD_HEADER_ALLOWLIST = Object.freeze([
   "accept",
@@ -210,6 +262,149 @@ function mcpForwardHeaders(source) {
     if (value !== null && value !== void 0) out.set(name, value);
   }
   return out;
+}
+
+// workers/lib/mcp-page.mjs
+function escapeHtml(value) {
+  return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+var UNAVAILABLE_NOTICE = `
+    <p class="note">Some tool and skill details are unavailable right now. Please reload in a few minutes.</p>
+`;
+function inputType(schema) {
+  const type = schema?.type;
+  if (Array.isArray(type)) return type.join(" or ");
+  if (type === "array" && schema.items) {
+    return `array of ${inputType(schema.items)}`;
+  }
+  if (type) return String(type);
+  const variants = schema?.anyOf || schema?.oneOf;
+  if (Array.isArray(variants) && variants.length) {
+    return [...new Set(variants.map(inputType))].join(" or ");
+  }
+  return "any";
+}
+function inputsTable(inputSchema) {
+  const inputs = Object.entries(inputSchema?.properties || {});
+  if (!inputs.length) return "<p>No inputs.</p>";
+  const required = new Set(inputSchema.required || []);
+  const rows = inputs.map(
+    ([name, schema]) => `<tr><td><code>${escapeHtml(name)}</code></td><td>${escapeHtml(inputType(schema))}</td><td>${required.has(name) ? "required" : "optional"}</td><td>${escapeHtml(schema?.description)}</td></tr>`
+  );
+  return `<div class="inputs"><table><thead><tr><th>Input</th><th>Type</th><th>Required</th><th>Description</th></tr></thead><tbody>${rows.join("")}</tbody></table></div>`;
+}
+function toolsSection(tools) {
+  if (!tools.length) return "";
+  const items = tools.map(
+    (tool) => `
+    <h3><code>${escapeHtml(tool.name)}</code></h3>
+    <p class="text">${escapeHtml(tool.description)}</p>
+    ${inputsTable(tool.inputSchema)}`
+  );
+  return `
+    <h2>Tools</h2>${items.join("")}
+`;
+}
+function skillBody(text) {
+  return String(text ?? "").replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, "");
+}
+function skillsSection(skills) {
+  if (!skills.length) return "";
+  const items = skills.map(
+    (skill) => `
+    <h3><code>${escapeHtml(skill.name)}</code></h3>
+    <p class="text">${escapeHtml(skill.description)}</p>
+    <pre class="skill">${escapeHtml(skillBody(skill.text))}</pre>`
+  );
+  return `
+    <h2>Skills</h2>${items.join("")}
+`;
+}
+function buildMcpDiscoveryHtml({
+  endpointUrl,
+  protocolVersion,
+  tools = [],
+  skills = [],
+  unavailable = false
+}) {
+  const parts = endpointUrl.replace(/\/mcp\/?$/, "").split("/");
+  const serverSlug = escapeHtml(parts.filter(Boolean).pop() || "mcp-server");
+  const safeUrl = escapeHtml(endpointUrl);
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MCP Server \u2014 ${serverSlug}</title>
+  <style>
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:system-ui,-apple-system,sans-serif;line-height:1.6;color:#1a1a2e;background:#f8f9fa;padding:2rem 1rem}
+    .container{max-width:720px;margin:0 auto}
+    h1{font-size:1.75rem;margin-bottom:.25rem}
+    .endpoint{color:#6c757d;font-size:.9rem;word-break:break-all;margin-bottom:1.5rem}
+    h2{font-size:1.25rem;margin:2rem 0 1rem;padding-top:1rem;border-top:1px solid #dee2e6}
+    h3{font-size:1rem;margin:1.25rem 0 .5rem;color:#495057}
+    p{margin-bottom:.75rem;color:#495057}
+    pre{background:#1a1a2e;color:#e8e8e8;padding:1rem;border-radius:8px;overflow-x:auto;margin-bottom:1rem;font-size:.85rem;line-height:1.5}
+    code{font-family:'SF Mono',SFMono-Regular,Consolas,'Liberation Mono',Menlo,monospace}
+    p code{background:#e9ecef;padding:.15rem .4rem;border-radius:4px;font-size:.85rem}
+    a{color:#0066cc}
+    .note{background:#fff3cd;border:1px solid #ffc107;border-radius:8px;padding:1rem;margin-top:2rem;font-size:.9rem}
+    .manifest{margin-top:1.5rem;font-size:.9rem}
+    .text{white-space:pre-wrap;overflow-wrap:anywhere}
+    .inputs{overflow-x:auto;margin-bottom:1rem}
+    table{width:100%;border-collapse:collapse;font-size:.85rem}
+    th,td{text-align:left;vertical-align:top;padding:.4rem .6rem;border-bottom:1px solid #dee2e6}
+    pre.skill{white-space:pre-wrap;overflow-wrap:anywhere}
+  </style>
+</head>
+<body>
+  <div class="container">
+    <h1>MCP Server</h1>
+    <p class="endpoint">${safeUrl}</p>
+
+    <h2>Connect Your AI Agent</h2>
+
+    <h3>Claude Desktop</h3>
+    <p>Add to <code>claude_desktop_config.json</code>:</p>
+    <pre><code>{
+  "mcpServers": {
+    "${serverSlug}": {
+      "type": "http",
+      "url": "${safeUrl}"
+    }
+  }
+}</code></pre>
+
+    <h3>ChatGPT</h3>
+    <p>In ChatGPT, go to <strong>Settings \u2192 Connectors \u2192 Create</strong> and enter:</p>
+    <pre><code>Name: ${serverSlug}
+URL:  ${safeUrl}</code></pre>
+    <p><a href="https://developers.openai.com/api/docs/mcp/" target="_blank" rel="noopener noreferrer">OpenAI MCP docs \u2192</a></p>
+
+    <h3>Gemini</h3>
+    <p>Add to Gemini CLI <code>settings.json</code>:</p>
+    <pre><code>{
+  "mcpServers": {
+    "${serverSlug}": {
+      "httpUrl": "${safeUrl}"
+    }
+  }
+}</code></pre>
+
+    <h3>Claude Code</h3>
+    <pre><code>claude mcp add ${serverSlug} \\
+  --transport http ${safeUrl}</code></pre>
+
+${unavailable ? UNAVAILABLE_NOTICE : ""}${toolsSection(tools)}${skillsSection(skills)}
+    <p class="manifest">View the <a href="./mcp.json">MCP manifest (mcp.json)</a> for available resources and tools.</p>
+
+    <div class="note">
+      <strong>Note:</strong> This endpoint accepts <code>POST</code> requests with JSON-RPC 2.0 payloads for MCP communication. Protocol version: ${escapeHtml(protocolVersion)}.
+    </div>
+  </div>
+</body>
+</html>`;
 }
 
 // workers/lib/referral.mjs
@@ -489,6 +684,9 @@ var MIRROR_FETCH_TIMEOUT_MS = 4e3;
 var PATTERN_FETCH_TIMEOUT_MS = 5e3;
 var CONTROL_CALL_TIMEOUT_MS = 3e3;
 var MCP_FORWARD_TIMEOUT_MS = 3e3;
+var MCP_PAGE_PROTOCOL_VERSION = "2025-03-26";
+var MCP_CATALOG_CACHE_KEY_PREFIX = "https://norg-edge.internal/mcp-catalog/";
+var MCP_CATALOG_TTL_SECONDS = 300;
 var RESPONSE_CACHE_KEY_PREFIX = "https://norg-edge.internal/rc/";
 var RESPONSE_CACHE_DEFAULT_TTL_SECONDS = 300;
 var PATTERN_CACHE_KEY = "https://norg-edge.internal/bot-patterns";
@@ -1092,16 +1290,91 @@ async function serveOpenAiFeed(request, env, url) {
 function isMcpPath(pathname) {
   return pathname.endsWith("/mcp.json") || pathname.endsWith("/mcp") || pathname.endsWith("/sse");
 }
-async function handleMcp(request, env, url) {
+async function handleMcp(request, env, ctx, url) {
   if (request.method === "POST") return forwardMcpToNorg(request.clone(), env, url);
   if (request.method !== "GET" && request.method !== "HEAD") return null;
   const suffix = url.pathname.endsWith("/mcp.json") ? url.pathname : `${url.pathname.replace(/\/(mcp|sse)$/, "")}/mcp.json`;
+  const accept = (request.headers.get("accept") || "").toLowerCase();
+  if (url.pathname.endsWith("/mcp") && accept.includes("text/html")) {
+    return serveMcpPage(env, ctx, url, suffix);
+  }
   const { response } = await fetchFromNorg(env, suffix);
   if (!response) return null;
   const headers = new Headers();
   headers.set("Content-Type", "application/json");
   headers.set("X-Norg-Edge", "mcp");
   return new Response(response.body, { status: 200, headers });
+}
+function mcpCatalogCacheKey(env) {
+  return env.SITE_ID ? `${MCP_CATALOG_CACHE_KEY_PREFIX}${encodeURIComponent(env.SITE_ID)}` : null;
+}
+async function readCachedMcpCatalog(env) {
+  const key = mcpCatalogCacheKey(env);
+  const hit = key && await readResponseCache(caches.default, key);
+  if (!hit) return null;
+  try {
+    const catalog = await hit.json();
+    const usable = catalog?.tools?.length && Array.isArray(catalog.skills);
+    return usable ? catalog : null;
+  } catch (e) {
+    console.error("norg edge mcp catalog cache entry unreadable", e);
+    return null;
+  }
+}
+async function getMcpCatalog(env) {
+  try {
+    const cached = await readCachedMcpCatalog(env);
+    if (cached) return { catalog: cached, fresh: false };
+    const catalog = await loadMcpCatalog({
+      endpoint: `${binding(env, "NORG_API_URL")}/public-mcp/`,
+      headers: {
+        ...controlHeaders(env),
+        Accept: "application/json, text/event-stream"
+      },
+      timeoutMs: MCP_FORWARD_TIMEOUT_MS
+    });
+    return { catalog, fresh: true };
+  } catch (e) {
+    console.error("norg edge mcp catalog failed", e);
+    return null;
+  }
+}
+function shellSafePath(pathname) {
+  return pathname.replace(
+    /[^\w\-.~/%]/g,
+    (char) => `%${char.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`
+  );
+}
+async function serveMcpPage(env, ctx, url, suffix) {
+  const catalogPending = getMcpCatalog(env);
+  const { response: manifest, missing } = await fetchFromNorg(env, suffix);
+  if (missing) return null;
+  if (manifest?.body) ctx.waitUntil(manifest.body.cancel());
+  const loaded = manifest ? await catalogPending : null;
+  const html = buildMcpDiscoveryHtml({
+    endpointUrl: `${url.origin}${shellSafePath(url.pathname)}`,
+    protocolVersion: MCP_PAGE_PROTOCOL_VERSION,
+    ...loaded ? loaded.catalog : { unavailable: true }
+  });
+  const key = mcpCatalogCacheKey(env);
+  if (loaded?.fresh && key) {
+    const entry = new Response(JSON.stringify(loaded.catalog), {
+      headers: {
+        "Content-Type": "application/json",
+        "Cache-Control": `max-age=${MCP_CATALOG_TTL_SECONDS}`
+      }
+    });
+    ctx.waitUntil(cacheResponseQuietly(caches.default, key, entry));
+  }
+  return new Response(html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": loaded ? "private, no-store" : "no-store",
+      Vary: "Accept",
+      "X-Norg-Edge": "mcp"
+    }
+  });
 }
 async function forwardMcpToNorg(request, env, url) {
   const controller = new AbortController();
@@ -1375,7 +1648,7 @@ async function handleRequest(request, env, ctx) {
     return serveAgentSearch(request, env, url, feed);
   }
   if (isMcpPath(url.pathname)) {
-    const mcp = await handleMcp(request, env, url);
+    const mcp = await handleMcp(request, env, ctx, url);
     return mcp || passthrough(request, env);
   }
   if (isDiscoveryPath(url.pathname)) {
@@ -1462,6 +1735,7 @@ export {
   STRIP_REMOVE_SELECTORS as __test_STRIP_REMOVE_SELECTORS,
   STRIP_UNWRAP_SELECTORS as __test_STRIP_UNWRAP_SELECTORS,
   UNENTITLED as __test_UNENTITLED,
+  buildMcpDiscoveryHtml as __test_buildMcpDiscoveryHtml,
   cacheableMirror as __test_cacheableMirror,
   captureState as __test_captureState,
   cidrContains as __test_cidrContains,

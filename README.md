@@ -252,9 +252,14 @@ below. To restore service immediately, set `EDGE_DISABLED` to `true`, or
 remove the route; your origin is unaffected either way.
 
 **`/mcp` or `/.well-known/mcp.json` returns your normal 404 page**
-Same "not rendered yet" condition as above — it resolves the same way. If you
-already have your own `/mcp` route, it keeps working: the worker falls
-through to your origin whenever NORG has nothing to serve at that path.
+Same "not rendered yet" condition as above — it resolves the same way. Once
+it is published, a browser opening `/mcp` gets a page with connection steps,
+tools and skills; every other client gets the JSON manifest.
+
+If you already have your own `/mcp` route, it keeps working: the worker falls
+through to your origin whenever NORG has nothing published at that path. The
+exception is a NORG error: until it clears, a browser opening `/mcp` sees
+NORG's page with a notice instead of your route.
 
 ---
 
