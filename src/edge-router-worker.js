@@ -578,8 +578,88 @@ async function constantTimeEqual(a, b) {
   return diff === 0;
 }
 
+// workers/lib/agent-search.mjs
+var AGENT_SEARCH_PATH = "/.well-known/search";
+var SEARCH_METHODS = /* @__PURE__ */ new Set(["GET", "QUERY"]);
+var UPSTREAM_TIMEOUT_MS = 1e4;
+function isAgentSearch(method, pathname) {
+  return pathname === AGENT_SEARCH_PATH && SEARCH_METHODS.has(method);
+}
+function visitHeaderValue(request, classification) {
+  const cf = request.cf || {};
+  const visit = {
+    is_ai_bot: classification.is_ai_bot,
+    bot_name: classification.bot_name,
+    company: classification.company,
+    purpose: classification.purpose,
+    ip_country: cf.country || null,
+    ip_city: cf.city || null,
+    asn: cf.asn || null,
+    as_organization: cf.asOrganization || null
+  };
+  const bytes = new TextEncoder().encode(JSON.stringify(visit));
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function upstreamUrl(apiUrl, url) {
+  const upstream = new URL(`${apiUrl}/api/v1/public/agent-search`);
+  for (const [name, value] of url.searchParams) {
+    if (name.toLowerCase() !== "host") upstream.searchParams.append(name, value);
+  }
+  upstream.searchParams.set("host", url.hostname);
+  return upstream.toString();
+}
+function upstreamInit(request, headers) {
+  const sent = { ...headers };
+  const userAgent = request.headers.get("user-agent");
+  if (userAgent) sent["User-Agent"] = userAgent;
+  const init = {
+    method: request.method,
+    headers: sent,
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS)
+  };
+  if (request.method === "QUERY") {
+    const contentType = request.headers.get("content-type");
+    if (contentType) sent["Content-Type"] = contentType;
+    init.body = request.body;
+    init.duplex = "half";
+  }
+  return init;
+}
+function replyHeaders(upstream) {
+  const headers = new Headers({
+    "X-Norg-Edge": "search",
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff"
+  });
+  for (const name of ["Content-Type", "Retry-After"]) {
+    const value = upstream?.get(name);
+    if (value) headers.set(name, value);
+  }
+  return headers;
+}
+async function proxyAgentSearch(request, url, { apiUrl, headers, classification }) {
+  try {
+    const upstream = await fetch(
+      upstreamUrl(apiUrl, url),
+      upstreamInit(request, {
+        ...headers,
+        "X-Norg-Visit": visitHeaderValue(request, classification)
+      })
+    );
+    return new Response(upstream.body, {
+      status: upstream.status,
+      headers: replyHeaders(upstream.headers)
+    });
+  } catch (e) {
+    console.error("norg edge agent search failed", e);
+    const unavailable = replyHeaders(null);
+    unavailable.set("Content-Type", "text/plain; charset=utf-8");
+    return new Response("Search is unavailable", { status: 503, headers: unavailable });
+  }
+}
+
 // workers/edge-router-worker.js
-var EDGE_SCRIPT_VERSION = "0.16.0";
+var EDGE_SCRIPT_VERSION = "1.0.0";
 var BINDING_DEFAULTS = {
   NORG_API_URL: "https://content-craft-api.norg.ai",
   NORG_CONTENT_BASE: "https://edge-content.norg.ai",
@@ -744,6 +824,8 @@ async function readFeedBody(response) {
       // Record-only switch and the AI-referral (citation) toggle, both per site
       // and both column flips on NORG's side — no redeploy to change either.
       captureOnly: data.capture_only === true,
+      // Only an explicit false turns agent search off; a missing key is on.
+      agentSearchEnabled: data.agent_search?.enabled !== false,
       citationTrackingEnabled: data.citation_tracking_enabled === true,
       // Per-site content version (a publish bumps it) and the disabled-by-default
       // response-cache config both ride this feed — no extra round trip.
@@ -1058,12 +1140,13 @@ function siblingNotFoundResponse(env) {
   setNonCacheable(headers);
   return new Response("Not found", { status: 404, headers });
 }
-async function serveOriginFirstArtifact(request, env, url, { alternateFormatHeaders = false, notFoundOnHtmlMiss = false } = {}) {
+async function serveOriginFirstArtifact(request, env, url, { alternateFormatHeaders = false, notFoundOnHtmlMiss = false, serveMiss = null } = {}) {
   const probeHeaders = new Headers(request.headers);
   probeHeaders.set(LOOP_GUARD_HEADER, "1");
   let origin = null;
   try {
-    origin = await passthrough(new Request(request, { headers: probeHeaders }), env);
+    const probe = serveMiss ? request.clone() : request;
+    origin = await passthrough(new Request(probe, { headers: probeHeaders }), env);
   } catch (e) {
     console.error("norg edge artifact origin probe failed", e);
   }
@@ -1071,6 +1154,7 @@ async function serveOriginFirstArtifact(request, env, url, { alternateFormatHead
     const contentType = origin.headers.get("content-type") || "";
     if (!/text\/html/i.test(contentType)) return origin;
   }
+  if (serveMiss) return serveMiss();
   const { response, missing } = await fetchFromNorg(env, pathToKeySuffix(url.pathname));
   if (response) {
     const served = mirrorResponse(response, env);
@@ -1080,6 +1164,18 @@ async function serveOriginFirstArtifact(request, env, url, { alternateFormatHead
     return siblingNotFoundResponse(env);
   }
   return origin || passthrough(request, env);
+}
+async function serveAgentSearch(request, env, url, feed) {
+  if (feed.agentSearchEnabled === false) {
+    return passthrough(request, env);
+  }
+  return serveOriginFirstArtifact(request, env, url, {
+    serveMiss: () => proxyAgentSearch(request, url, {
+      apiUrl: binding(env, "NORG_API_URL"),
+      headers: controlHeaders(env),
+      classification: classifyAgent(request.headers.get("user-agent") || "", feed.patterns)
+    })
+  });
 }
 function isReservedNorgPath(pathname) {
   return pathname.startsWith(RESERVED_NORG_PREFIX);
@@ -1342,6 +1438,7 @@ function isPassthrough(request, env) {
   if (method === "HEAD" && isNotFoundSiblingPath(new URL(request.url).pathname))
     return false;
   if (method === "POST" && isMcpPath(new URL(request.url).pathname)) return false;
+  if (method === "QUERY" && isAgentSearch(method, new URL(request.url).pathname)) return false;
   return true;
 }
 async function isHealthProbe(request, env) {
@@ -1547,6 +1644,9 @@ async function handleRequest(request, env, ctx) {
   const feed = await getBotFeed(env, ctx);
   if (!feed.entitled) return passthrough(request, env);
   if (feed.captureOnly) return capture();
+  if (isAgentSearch(request.method, url.pathname)) {
+    return serveAgentSearch(request, env, url, feed);
+  }
   if (isMcpPath(url.pathname)) {
     const mcp = await handleMcp(request, env, ctx, url);
     return mcp || passthrough(request, env);
